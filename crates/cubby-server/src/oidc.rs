@@ -114,6 +114,9 @@ struct Claims {
 
 pub struct OidcState {
     cfg: OidcConfig,
+    /// The `Origin` a browser sends from this site, from the configured address; `None` if that
+    /// address has none, and then no `Origin` matches.
+    origin: Option<String>,
     issuer: String,
     client: reqwest::Client,
     discovery: RwLock<Option<Arc<Discovery>>>,
@@ -188,7 +191,13 @@ pub fn login_url(next: &str) -> String {
 
 impl OidcState {
     pub fn new(cfg: &OidcConfig) -> OidcState {
+        let origin = reqwest::Url::parse(&cfg.base_url)
+            .ok()
+            .map(|u| u.origin())
+            .filter(|o| o.is_tuple())
+            .map(|o| o.ascii_serialization());
         OidcState {
+            origin,
             issuer: cfg.issuer.trim_end_matches('/').to_string(),
             cfg: cfg.clone(),
             client: reqwest::Client::builder()
@@ -200,6 +209,20 @@ impl OidcState {
             keys: RwLock::new(None),
             pending: Mutex::new(HashMap::new()),
             revoked: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// Whether the browser says the request came from this site: `Origin` decides, and only where
+    /// it is missing does `Sec-Fetch-Site: same-origin` do.
+    pub fn from_own_origin(&self, headers: &HeaderMap) -> bool {
+        match headers.get(header::ORIGIN) {
+            Some(o) => self
+                .origin
+                .as_deref()
+                .is_some_and(|own| o.as_bytes() == own.as_bytes()),
+            None => headers
+                .get("sec-fetch-site")
+                .is_some_and(|s| s.as_bytes() == b"same-origin"),
         }
     }
 
@@ -673,4 +696,34 @@ async fn logout(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Respo
         Err(_) => "/signed-out".into(),
     };
     redirect(&to, Some(o.cookie("", 0)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn accepts(base_url: &str, origin: &str) -> bool {
+        let o = OidcState::new(&OidcConfig {
+            issuer: String::new(),
+            client_id: String::new(),
+            client_secret: String::new(),
+            base_url: base_url.into(),
+            group: String::new(),
+            session_ttl: DEFAULT_SESSION_TTL,
+            session_key: String::new(),
+        });
+        let mut h = HeaderMap::new();
+        h.insert(header::ORIGIN, origin.parse().unwrap());
+        o.from_own_origin(&h)
+    }
+
+    #[test]
+    fn the_own_origin_is_the_configured_address_as_a_browser_writes_it() {
+        assert!(accepts(
+            "https://Cubby.example:443/",
+            "https://cubby.example"
+        ));
+        assert!(accepts("http://127.0.0.1:8790", "http://127.0.0.1:8790"));
+        assert!(!accepts("localhost:8790", "null"));
+    }
 }
