@@ -121,7 +121,7 @@ impl Env {
     }
 
     async fn parent_post(&self, path: &str, jwt: Option<&str>) -> (StatusCode, Value) {
-        let mut r = Request::post(path);
+        let mut r = Request::post(path).header("origin", support::BASE_URL);
         if let Some(j) = jwt {
             r = r.header("cookie", j);
         }
@@ -153,6 +153,7 @@ impl Env {
         let mut r = Request::builder()
             .method(method)
             .uri(path)
+            .header("origin", support::BASE_URL)
             .header("cookie", self.parent_session().await);
         let b = match body {
             Some(b) => {
@@ -1083,4 +1084,216 @@ async fn a_grant_that_is_not_this_childs_cannot_be_removed() {
         .parent("DELETE", "/api/parent/children/nobody/extra/nonesuch", None)
         .await;
     assert_eq!(s, StatusCode::NOT_FOUND);
+}
+
+/// Every route the sources register for a method that can change something, except the ones the
+/// session cookie does not let in (`/api/child/*`) and sign-out. Read from the code, so a new route
+/// is tested without being named here.
+fn changing_routes() -> Vec<(&'static str, String)> {
+    let src = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut out = vec![];
+    for file in std::fs::read_dir(src).unwrap() {
+        let code = std::fs::read_to_string(file.unwrap().path()).unwrap();
+        for unread in [".nest(", ".route_service(", "MethodFilter"] {
+            assert!(!code.contains(unread), "teach this scan about {unread}");
+        }
+        for call in code.split(".route(").skip(1) {
+            let mut depth = 1;
+            let end = call.find(|c| {
+                depth += i32::from(c == '(') - i32::from(c == ')');
+                depth == 0
+            });
+            let call = &call[..end.unwrap()];
+            let path = call.split('"').nth(1).expect("a literal route path");
+            if path.starts_with("/api/child/") || path == "/auth/logout" {
+                continue;
+            }
+            for (router, method) in [
+                ("post", "POST"),
+                ("put", "PUT"),
+                ("patch", "PATCH"),
+                ("delete", "DELETE"),
+                ("any", "POST"),
+            ] {
+                let registered = call
+                    .match_indices(&format!("{router}("))
+                    .any(|(i, _)| !call[..i].ends_with(|c: char| c.is_alphanumeric() || c == '_'));
+                if registered {
+                    out.push((method, path.to_string()));
+                }
+            }
+        }
+    }
+    out
+}
+
+/// `path` with every `{...}` segment replaced by `id`.
+fn with_id(path: &str, id: &str) -> String {
+    path.split('/')
+        .map(|s| if s.starts_with('{') { id } else { s })
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+/// Every row of the family's database.
+fn everything(e: &Env) -> Vec<String> {
+    let c = e.family();
+    let tables: Vec<String> = c
+        .prepare("SELECT name FROM sqlite_master WHERE type='table' ORDER BY name")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    let mut out = vec![];
+    for t in tables {
+        let mut q = c.prepare(&format!("SELECT * FROM \"{t}\"")).unwrap();
+        let n = q.column_count();
+        let mut rows = q.query([]).unwrap();
+        while let Some(r) = rows.next().unwrap() {
+            let cells: Vec<rusqlite::types::Value> = (0..n).map(|i| r.get(i).unwrap()).collect();
+            out.push(format!("{t} {cells:?}"));
+        }
+    }
+    out
+}
+
+impl Env {
+    async fn send(&self, method: &str, path: &str, headers: &[(&str, &str)]) -> StatusCode {
+        let mut r = Request::builder()
+            .method(method)
+            .uri(path)
+            .header("content-type", "application/json");
+        for (k, v) in headers {
+            r = r.header(*k, *v);
+        }
+        self.call(r.body(Body::from("{}")).unwrap()).await.0
+    }
+}
+
+#[tokio::test]
+async fn a_change_the_cookie_would_let_in_from_another_site_is_refused_on_every_route() {
+    let e = env().await;
+    e.videos();
+    let (child, _) = e.child_with_device().await;
+    let (_, policy) = e
+        .parent(
+            "POST",
+            "/api/parent/policies",
+            Some(json!({"url": "youtube.com/channel/ch1"})),
+        )
+        .await;
+    let (_, kids) = e.parent("GET", "/api/parent/children", None).await;
+    let device = kids[0]["devices"][0]["id"].as_str().unwrap();
+    let ids = [&child, device, policy["id"].as_str().unwrap(), "v1"];
+
+    let cookie = e.parent_session().await;
+    let hostile: [&[(&str, &str)]; 8] = [
+        &[("origin", "https://notes.example")],
+        &[("origin", "https://evil.test")],
+        &[("origin", "http://cubby.example")],
+        &[("origin", "null")],
+        &[],
+        &[("sec-fetch-site", "same-site")],
+        &[
+            ("origin", "https://notes.example"),
+            ("sec-fetch-site", "same-origin"),
+        ],
+        &[
+            ("origin", "https://notes.example"),
+            ("authorization", "Bearer made-up"),
+        ],
+    ];
+    let routes = changing_routes();
+    assert!(
+        routes.contains(&("POST", "/api/parent/videos/{id}/approve".to_string())),
+        "the scan found {routes:?}"
+    );
+    let before = everything(&e);
+    for (method, route) in &routes {
+        for id in ids {
+            let path = with_id(route, id);
+            for from in hostile {
+                let mut headers = vec![("cookie", cookie.as_str())];
+                headers.extend_from_slice(from);
+                assert_eq!(
+                    e.send(method, &path, &headers).await,
+                    StatusCode::FORBIDDEN,
+                    "{method} {path} {from:?}"
+                );
+            }
+        }
+    }
+    assert_eq!(
+        everything(&e),
+        before,
+        "a refused request changed something"
+    );
+
+    for (method, route) in &routes {
+        let path = with_id(route, "ghost");
+        for from in [
+            ("origin", support::BASE_URL),
+            ("sec-fetch-site", "same-origin"),
+        ] {
+            let s = e
+                .send(method, &path, &[("cookie", cookie.as_str()), from])
+                .await;
+            assert!(
+                s != StatusCode::FORBIDDEN && s != StatusCode::UNAUTHORIZED,
+                "{method} {path} {from:?}: {s}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn devices_sign_out_and_dead_sessions_are_not_held_to_the_origin() {
+    let e = env().await;
+    let cookie = e.parent_session().await;
+    let (_, c) = e
+        .parent(
+            "POST",
+            "/api/parent/children",
+            Some(json!({"name": "Ada", "tz": "UTC"})),
+        )
+        .await;
+    let id = c["id"].as_str().unwrap();
+    let (_, code) = e
+        .parent("POST", &format!("/api/parent/children/{id}/pairing"), None)
+        .await;
+    let r = Request::post("/api/child/pair")
+        .header("cookie", &cookie)
+        .header("content-type", "application/json")
+        .body(Body::from(json!({"code": code["code"]}).to_string()))
+        .unwrap();
+    let (s, paired) = e.call(r).await;
+    assert_eq!(s, StatusCode::OK, "{paired}");
+    let bearer = format!("Bearer {}", paired["token"].as_str().unwrap());
+    let r = Request::post("/api/child/play")
+        .header("cookie", &cookie)
+        .header("authorization", bearer)
+        .header("content-type", "application/json")
+        .body(Body::from(json!({"youtube_id": "v1"}).to_string()))
+        .unwrap();
+    let (s, played) = e.call(r).await;
+    assert_eq!(s, StatusCode::OK, "{played}");
+
+    let foreign = ("origin", "https://evil.test");
+    let add = "/api/parent/children";
+    assert_eq!(
+        e.send("POST", add, &[("cookie", "cubby_session=stale"), foreign])
+            .await,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        e.send("POST", "/auth/logout", &[("cookie", &cookie), foreign])
+            .await,
+        StatusCode::SEE_OTHER
+    );
+    assert_eq!(
+        e.send("POST", add, &[("cookie", &cookie), foreign]).await,
+        StatusCode::UNAUTHORIZED,
+        "signed out"
+    );
 }

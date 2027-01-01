@@ -222,10 +222,12 @@ test.describe('smoke walk, pointed at the harness stack', () => {
 	test('passes, and walks both the parent and the child steps', async ({ baseURL, request }) => {
 		// The request context follows /auth/login through the fake provider and keeps the session cookie.
 		await request.get('/auth/login');
-		const kid = await (await request.post('/api/parent/children', { data: { name: 'Smoke', avatar: '', tz: 'UTC' } })).json();
+		// A browser names the site it is on when it changes something; this context does not by itself.
+		const headers = { origin: new URL(baseURL).origin };
+		const kid = await (await request.post('/api/parent/children', { headers, data: { name: 'Smoke', avatar: '', tz: 'UTC' } })).json();
 		const kids = await (await request.get('/api/parent/children')).json();
 		const id = kid.id ?? kids.find((c) => c.name === 'Smoke').id;
-		const { code } = await (await request.post(`/api/parent/children/${id}/pairing`)).json();
+		const { code } = await (await request.post(`/api/parent/children/${id}/pairing`, { headers })).json();
 		const { token } = await (await request.post('/api/child/pair', { data: { code } })).json();
 		const r = spawnSync('npx', ['playwright', 'test', '-c', 'playwright.smoke.config.js'], {
 			encoding: 'utf8',

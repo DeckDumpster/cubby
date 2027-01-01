@@ -1,5 +1,6 @@
 //! Identity routes and the two guards: the OIDC session cookie for `/api/parent/*`, the device bearer
-//! token for `/api/child/*` (except `/api/child/pair`, which is how a device gets one).
+//! token for `/api/child/*` (except `/api/child/pair`, which is how a device gets one). In front of
+//! every route, [`own_site_guard`] refuses a change the session cookie would let in from elsewhere.
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -7,7 +8,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use axum::body::to_bytes;
 use axum::extract::{ConnectInfo, Path, Request, State};
-use axum::http::{StatusCode, header};
+use axum::http::{Method, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::Response;
 use axum::routing::{get, post};
@@ -65,6 +66,35 @@ impl AppState {
         }
         Ok(Some(db(registry.open_family(family_id))?))
     }
+}
+
+/// Refuses, with a 403, a request that can change something, carries a live session cookie and did
+/// not come from this site's own origin: a sibling site's requests carry the cookie too. It is
+/// layered over the whole app, so a new route is covered. `/api/child/*` is let in by a device
+/// token or a pairing code, never the cookie, and sign-out is left to work as it did.
+pub(crate) async fn own_site_guard(
+    State(state): State<Arc<AppState>>,
+    req: Request,
+    next: Next,
+) -> Result<Response> {
+    let path = req.uri().path();
+    let safe = matches!(*req.method(), Method::GET | Method::HEAD | Method::OPTIONS);
+    if !safe
+        && !path.starts_with("/api/child/")
+        && path != "/auth/logout"
+        && let Some(oidc) = state.oidc.as_ref()
+        && crate::oidc::session_token(req.headers())
+            .and_then(|t| oidc.session_email(&t))
+            .is_some()
+        && !oidc.from_own_origin(req.headers())
+    {
+        state.count("cubby_parent_auth", "cross_site");
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "the request did not come from this site",
+        ));
+    }
+    Ok(next.run(req).await)
 }
 
 /// Requires a live OIDC session and that its email is one of the family's parents. Fails closed:

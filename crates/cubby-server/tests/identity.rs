@@ -117,7 +117,7 @@ impl Env {
     }
 
     async fn parent_post(&self, path: &str, jwt: Option<&str>) -> (StatusCode, Value) {
-        let mut r = Request::post(path);
+        let mut r = Request::post(path).header("origin", support::BASE_URL);
         if let Some(j) = jwt {
             r = r.header("cookie", j);
         }

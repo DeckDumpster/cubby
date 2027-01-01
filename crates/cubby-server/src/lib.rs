@@ -246,6 +246,10 @@ pub fn app_with_hooks(
         .route("/api/{*rest}", axum::routing::any(api_not_found))
         .nest_service("/thumbs", ServeDir::new(config.data_dir.join("thumbs")))
         .fallback_service(spa)
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            identity::own_site_guard,
+        ))
         .layer(middleware::from_fn_with_state(state, parent_page_login))
         .layer(middleware::from_fn_with_state(sink, observe))
         .layer(middleware::from_fn(capture_log_line))
