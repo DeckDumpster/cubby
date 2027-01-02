@@ -554,6 +554,12 @@ fn recorded() -> cubby_yt::FixtureTransport {
         &[("part", "snippet,contentDetails,status"), ("id", "v5,pick")],
         json!({"items": [video("v5"), video("pick")]}),
     );
+    // The playlist when `pick` was fetched moments ago.
+    t.add(
+        "videos",
+        &[("part", "snippet,contentDetails,status"), ("id", "v5")],
+        json!({"items": [video("v5")]}),
+    );
     // The channel's uploads when v5 was fetched moments ago; v4 is not returned, as if private.
     t.add(
         "videos",
@@ -681,7 +687,7 @@ async fn a_failed_fetch_is_told_and_marked_until_a_later_one_succeeds() {
         down.store(false, Ordering::SeqCst);
         e.family()
             .execute(
-                "INSERT INTO yt_quota VALUES(?1, 'videos', ?2)",
+                "INSERT OR REPLACE INTO yt_quota VALUES(?1, 'videos', ?2)",
                 rusqlite::params![(now() / 86_400).to_string(), cubby_yt::DAILY_QUOTA_LIMIT],
             )
             .unwrap();
