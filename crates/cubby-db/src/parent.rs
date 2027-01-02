@@ -17,9 +17,18 @@ pub struct Policy {
     pub added_at: i64,
     /// The video or channel title when its metadata is known, else empty.
     pub title: String,
-    /// True until the worker (or the allow request) has ingested what the policy names: the
-    /// video's metadata, or any video a channel or playlist expands to.
+    /// True until the worker (or the allow request) has fetched what the policy names: the
+    /// video's metadata, or a channel's or playlist's videos.
     pub pending: bool,
+}
+
+/// A request a parent has just answered.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Resolved {
+    /// The request's kind.
+    pub kind: String,
+    /// The channel policy that "allow-channel" added (or found), whose videos are to be fetched.
+    pub channel_policy: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -218,7 +227,7 @@ pub fn list_policies(conn: &Connection) -> Result<Vec<Policy>> {
             END, (SELECT label FROM policy_label WHERE policy_id=p.id), ''),
             CASE p.kind
               WHEN 'video' THEN NOT EXISTS (SELECT 1 FROM videos WHERE youtube_id = p.youtube_id)
-              ELSE NOT EXISTS (SELECT 1 FROM allowed_videos a WHERE a.policy_id = p.id)
+              ELSE NOT EXISTS (SELECT 1 FROM policy_fetch f WHERE f.policy_id = p.id)
             END
          FROM allow_policies p WHERE p.removed_at IS NULL ORDER BY p.added_at, p.id",
     )?;
@@ -761,7 +770,7 @@ pub fn resolve_request(
     action: &str,
     n: usize,
     now: i64,
-) -> Result<Option<String>> {
+) -> Result<Option<Resolved>> {
     let resolution = match action {
         "allow-channel" => "allowed-channel",
         "allow-more" => "allowed-more",
@@ -781,11 +790,12 @@ pub fn resolve_request(
         return Ok(None);
     };
     let tx = conn.unchecked_transaction()?;
+    let mut channel_policy = None;
     if action != "dismiss" {
         let channel = channel
             .ok_or_else(|| DbError::Invalid("the video's channel is not known yet".to_string()))?;
         if action == "allow-channel" {
-            add_policy(&tx, "channel", &channel, Some(&child), now)?;
+            channel_policy = Some(add_policy(&tx, "channel", &channel, Some(&child), now)?);
         } else {
             let mut s = tx.prepare(
                 "SELECT youtube_id FROM videos v WHERE channel_id=?1 AND unavailable_at IS NULL
@@ -809,7 +819,10 @@ pub fn resolve_request(
         params![id, now, resolution],
     )?;
     tx.commit()?;
-    Ok(Some(kind))
+    Ok(Some(Resolved {
+        kind,
+        channel_policy,
+    }))
 }
 
 pub fn get_budget(conn: &Connection, child: &str) -> Result<Budget> {
@@ -1069,16 +1082,17 @@ mod tests {
         let c = mem();
         request(&c, "r1", "more-from-channel", "v1");
         assert_eq!(open_requests(&c).unwrap().len(), 1);
-        let kind = resolve_request(&c, "r1", "allow-channel", 0, 9)
+        let done = resolve_request(&c, "r1", "allow-channel", 0, 9)
             .unwrap()
             .unwrap();
-        assert_eq!(kind, "more-from-channel");
+        assert_eq!(done.kind, "more-from-channel");
         let ps = list_policies(&c).unwrap();
         assert_eq!(
             (ps[0].kind.as_str(), ps[0].youtube_id.as_str()),
             ("channel", "ch1")
         );
         assert_eq!(ps[0].child_id.as_deref(), Some("a"));
+        assert_eq!(done.channel_policy.as_deref(), Some(ps[0].id.as_str()));
         assert_eq!(playable(&c, "a"), ["v1", "v2", "v3"]);
         assert!(playable(&c, "b").is_empty());
         assert!(open_requests(&c).unwrap().is_empty());

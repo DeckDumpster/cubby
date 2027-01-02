@@ -9,7 +9,7 @@ use crate::schema;
 /// The family schema version this build understands: one migration per version.
 pub const FAMILY_VERSION: i64 = MIGRATIONS.len() as i64;
 
-const MIGRATIONS: [&str; 12] = [
+const MIGRATIONS: [&str; 13] = [
     include_str!("family_v1.sql"),
     include_str!("family_v2.sql"),
     include_str!("family_v3.sql"),
@@ -22,6 +22,7 @@ const MIGRATIONS: [&str; 12] = [
     include_str!("family_v10.sql"),
     include_str!("family_v11.sql"),
     include_str!("family_v12.sql"),
+    include_str!("family_v13.sql"),
 ];
 
 /// Brings `conn` up to this build's family schema; refuses a newer one.

@@ -41,7 +41,7 @@ pub struct Config {
     /// Pocket ID sign-in settings; without them every parent route refuses.
     pub oidc: Option<OidcConfig>,
     /// YouTube Data API key; with it, allowing a link ingests its metadata before the request
-    /// returns. Empty leaves that to the worker's timer.
+    /// returns. Empty leaves that to the worker's nightly run.
     pub yt_api_key: String,
 }
 
@@ -158,8 +158,9 @@ pub type ChannelResolver = Arc<
         + Sync,
 >;
 
-/// Runs one metadata pass over a family's database; called when a parent allows a link.
-pub type Ingest = Arc<dyn Fn(&rusqlite::Connection) + Send + Sync>;
+/// Fetches what one allow policy (by id) names into a family's database; called when a parent
+/// allows a link or a channel.
+pub type Ingest = Arc<dyn Fn(&rusqlite::Connection, &str) + Send + Sync>;
 
 impl AppState {
     /// Fire-and-forget counter push; never blocks or fails the request.
@@ -186,12 +187,12 @@ pub fn app(config: &Config) -> Result<Router, String> {
     let ingest: Option<Ingest> = (!config.yt_api_key.is_empty()).then(|| {
         let key = config.yt_api_key.clone();
         let thumbs = config.data_dir.join("thumbs");
-        Arc::new(move |conn: &rusqlite::Connection| {
+        Arc::new(move |conn: &rusqlite::Connection, policy: &str| {
             let now = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map_or(0, |d| d.as_secs() as i64);
             let transport = cubby_yt::HttpTransport::new(&key);
-            cubby_worker::run_pass(conn, &transport, now, Some(&thumbs));
+            cubby_worker::fetch_policy(conn, &transport, now, Some(&thumbs), policy);
         }) as Ingest
     });
     let resolver: Option<ChannelResolver> = (!config.yt_api_key.is_empty()).then(|| {
@@ -209,7 +210,7 @@ pub fn app(config: &Config) -> Result<Router, String> {
     app_with_hooks(config, ingest, resolver)
 }
 
-/// [`app`] with the allow-time metadata pass supplied by the caller (tests pass a fixture one).
+/// [`app`] with the allow-time metadata fetch supplied by the caller (tests pass a fixture one).
 pub fn app_with_ingest(config: &Config, ingest: Option<Ingest>) -> Result<Router, String> {
     app_with_hooks(config, ingest, None)
 }

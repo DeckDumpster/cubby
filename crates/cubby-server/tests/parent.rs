@@ -3,6 +3,8 @@
 //! child device may play.
 
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
@@ -510,49 +512,190 @@ async fn the_parent_api_needs_a_parent() {
     assert_eq!(e.call(r).await.0, StatusCode::UNAUTHORIZED);
 }
 
-fn fixture_ingest() -> cubby_server::Ingest {
-    std::sync::Arc::new(|conn: &Connection| {
-        let mut t = cubby_yt::FixtureTransport::default();
-        t.add(
-            "videos",
-            &[
-                ("part", "snippet,contentDetails,status"),
-                ("id", "yebNIHKAC4A"),
-            ],
-            json!({"items": [{"id": "yebNIHKAC4A",
-                "snippet": {"title": "Allowed now", "channelId": "UCx", "channelTitle": "Chan",
-                    "tags": [], "thumbnails": {}},
-                "contentDetails": {"duration": "PT4M13S"},
-                "status": {"privacyStatus": "public", "madeForKids": true}}]}),
-        );
-        cubby_worker::run_pass(conn, &t, now(), None);
+/// The worker's own allow-time fetch over recorded Data API answers; while `down` is set, every
+/// call to the API fails.
+fn fixture_ingest_unless(down: Arc<AtomicBool>) -> cubby_server::Ingest {
+    Arc::new(move |conn: &Connection, policy: &str| {
+        let t = if down.load(Ordering::SeqCst) {
+            cubby_yt::FixtureTransport::default()
+        } else {
+            recorded()
+        };
+        cubby_worker::fetch_policy(conn, &t, now(), None, policy);
     })
 }
 
+fn fixture_ingest() -> cubby_server::Ingest {
+    fixture_ingest_unless(Arc::default())
+}
+
+/// Channel `UCchan` (v1 to v5, v4 private), playlist `PLmix` (v5 and `pick`) and video `pick`.
+fn recorded() -> cubby_yt::FixtureTransport {
+    let mut t = cubby_yt::FixtureTransport::from_dir(
+        &PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../cubby-yt/tests/fixtures"),
+    )
+    .unwrap();
+    t.add(
+        "playlistItems",
+        &[
+            ("part", "contentDetails"),
+            ("playlistId", "PLmix"),
+            ("maxResults", "50"),
+        ],
+        json!({"items": [{"contentDetails": {"videoId": "v5"}},
+            {"contentDetails": {"videoId": "pick"}}]}),
+    );
+    let video = |id: &str| {
+        json!({"id": id, "snippet": {"title": id, "channelId": "UCchan", "channelTitle": "Chan"},
+            "contentDetails": {"duration": "PT4M"}, "status": {"privacyStatus": "public"}})
+    };
+    t.add(
+        "videos",
+        &[("part", "snippet,contentDetails,status"), ("id", "v5,pick")],
+        json!({"items": [video("v5"), video("pick")]}),
+    );
+    // The playlist when `pick` was fetched moments ago.
+    t.add(
+        "videos",
+        &[("part", "snippet,contentDetails,status"), ("id", "v5")],
+        json!({"items": [video("v5")]}),
+    );
+    // The channel's uploads when v5 was fetched moments ago; v4 is not returned, as if private.
+    t.add(
+        "videos",
+        &[
+            ("part", "snippet,contentDetails,status"),
+            ("id", "v1,v2,v3,v4"),
+        ],
+        json!({"items": [video("v1"), video("v2"), video("v3")]}),
+    );
+    t
+}
+
+const VIDEO_URL: &str = "https://youtu.be/pickpickpic";
+const CHANNEL_URL: &str = "https://www.youtube.com/channel/UCchan";
+const PLAYLIST_URL: &str = "https://www.youtube.com/playlist?list=PLmix";
+
 /// What the child's home and search read from: the `playable` set for `child`.
-fn playable(e: &Env, child: &str) -> usize {
-    cubby_db::browse::playable_videos(&e.family(), child)
+fn playable(e: &Env, child: &str) -> Vec<String> {
+    let mut ids: Vec<String> = cubby_db::browse::playable_videos(&e.family(), child)
         .unwrap()
-        .len()
+        .into_iter()
+        .map(|v| v.youtube_id)
+        .collect();
+    ids.sort();
+    ids
+}
+
+impl Env {
+    async fn allow(&self, url: &str) -> Value {
+        let (s, p) = self
+            .parent("POST", "/api/parent/policies", Some(json!({"url": url})))
+            .await;
+        assert_eq!(s, StatusCode::OK, "{p}");
+        p
+    }
+
+    async fn remove(&self, policy: &Value) {
+        let id = policy["id"].as_str().unwrap();
+        let (s, b) = self
+            .parent("DELETE", &format!("/api/parent/policies/{id}"), None)
+            .await;
+        assert_eq!(s, StatusCode::OK, "{b}");
+    }
+
+    async fn pending(&self) -> Value {
+        let (_, pols) = self.parent("GET", "/api/parent/policies", None).await;
+        pols[0]["pending"].clone()
+    }
 }
 
 #[tokio::test]
-async fn an_allowed_video_reaches_the_child_without_a_worker_tick() {
+async fn what_a_parent_allows_removes_or_blocks_reaches_the_child_without_a_worker_run() {
     let e = env_full(true, "", Some(fixture_ingest())).await;
     let (child, _) = e.child_with_device().await;
-    assert_eq!(playable(&e, &child), 0);
-    let (s, p) = e
-        .parent(
-            "POST",
-            "/api/parent/policies",
-            Some(json!({"url": "https://youtu.be/yebNIHKAC4A"})),
-        )
+    assert!(playable(&e, &child).is_empty());
+
+    let video = e.allow("https://youtu.be/pick").await;
+    assert_eq!(video["pending"], false);
+    assert_eq!(playable(&e, &child), ["pick"]);
+    let playlist = e.allow(PLAYLIST_URL).await;
+    assert_eq!(playlist["pending"], false);
+    assert_eq!(playable(&e, &child), ["pick", "v5"]);
+    // v5 is already known by now; the rest of its channel still arrives.
+    let channel = e.allow(CHANNEL_URL).await;
+    assert_eq!(channel["pending"], false);
+    assert_eq!(playable(&e, &child), ["pick", "v1", "v2", "v3", "v5"]);
+
+    e.remove(&channel).await;
+    assert_eq!(
+        playable(&e, &child),
+        ["pick", "v5"],
+        "the playlist keeps v5"
+    );
+    e.remove(&video).await;
+    assert_eq!(playable(&e, &child), ["pick", "v5"], "and pick");
+    e.parent("POST", "/api/parent/videos/pick/block", Some(json!({})))
         .await;
-    assert_eq!(s, StatusCode::OK, "{p}");
-    assert_eq!(playable(&e, &child), 1, "the child sees it at once");
-    let (_, pols) = e.parent("GET", "/api/parent/policies", None).await;
-    assert_eq!(pols[0]["pending"], false);
-    assert_eq!(pols[0]["title"], "Allowed now");
+    assert_eq!(playable(&e, &child), ["v5"]);
+    e.remove(&playlist).await;
+    assert!(playable(&e, &child).is_empty());
+}
+
+#[tokio::test]
+async fn allowing_the_channel_of_a_childs_request_fetches_it_at_once() {
+    let down = Arc::new(AtomicBool::new(false));
+    let e = env_full(true, "", Some(fixture_ingest_unless(down.clone()))).await;
+    let (child, _) = e.child_with_device().await;
+    e.family()
+        .execute_batch(&format!(
+            "INSERT INTO videos(youtube_id,title,channel_id,fetched_at)
+                VALUES('v1','One','UCchan',0);
+             INSERT INTO requests(id,child_id,kind,youtube_id,created_at)
+                VALUES('r1','{child}','more-from-channel','v1',0),
+                      ('r2','{child}','more-from-channel','v1',0)"
+        ))
+        .unwrap();
+    let allow = || Some(json!({"action": "allow-channel"}));
+
+    down.store(true, Ordering::SeqCst);
+    let (s, b) = e
+        .parent("POST", "/api/parent/requests/r1/resolve", allow())
+        .await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert_eq!(b["pending"], true, "told, though one video is known");
+    assert_eq!(e.pending().await, true);
+
+    down.store(false, Ordering::SeqCst);
+    let (_, b) = e
+        .parent("POST", "/api/parent/requests/r2/resolve", allow())
+        .await;
+    assert_eq!(b["pending"], false);
+    assert_eq!(e.pending().await, false);
+    assert_eq!(playable(&e, &child), ["v1", "v2", "v3", "v5"]);
+}
+
+#[tokio::test]
+async fn a_failed_fetch_is_told_and_marked_until_a_later_one_succeeds() {
+    for url in ["https://youtu.be/pick", CHANNEL_URL, PLAYLIST_URL] {
+        let down = Arc::new(AtomicBool::new(true));
+        let e = env_full(true, "", Some(fixture_ingest_unless(down.clone()))).await;
+        assert_eq!(e.allow(url).await["pending"], true, "{url}");
+        assert_eq!(e.pending().await, true, "{url}");
+
+        // The API is back but the day's quota is spent.
+        down.store(false, Ordering::SeqCst);
+        e.family()
+            .execute(
+                "INSERT OR REPLACE INTO yt_quota VALUES(?1, 'videos', ?2)",
+                rusqlite::params![(now() / 86_400).to_string(), cubby_yt::DAILY_QUOTA_LIMIT],
+            )
+            .unwrap();
+        assert_eq!(e.allow(url).await["pending"], true, "{url}");
+
+        cubby_worker::run_pass(&e.family(), recorded(), now() + 86_400, None);
+        assert_eq!(e.pending().await, false, "{url}");
+    }
 }
 
 #[tokio::test]

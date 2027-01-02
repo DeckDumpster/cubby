@@ -100,14 +100,15 @@ fn later_runs_page_only_until_a_known_id() {
         json!({"items":[{"id":"v6","snippet":{"title":"Six","channelId":"UCchan","channelTitle":"Chan"},"contentDetails":{"duration":"PT1M"},"status":{"privacyStatus":"public"}}]}),
     );
     let before = t.calls().len();
-    let r = run_pass(&c, &t, T0 + 900, None);
+    let r = run_pass(&c, &t, T0 + DAY_S, None);
     assert_eq!(r.outcome, "ok");
     let calls = t.calls()[before..].to_vec();
     assert_eq!(
         calls,
         [
             "playlistItems?maxResults=50&part=contentDetails&playlistId=UUchan",
-            "videos?id=v6&part=snippet,contentDetails,status"
+            "videos?id=v6&part=snippet,contentDetails,status",
+            "videos?id=v1,v2,v3,v4,v5&part=snippet,contentDetails,status"
         ]
     );
     assert_eq!(
@@ -134,6 +135,21 @@ fn a_video_policy_creates_an_approved_row() {
 }
 
 #[test]
+fn a_whole_channel_arrives_when_one_of_its_videos_is_already_known() {
+    let c = db(&[("p1", "channel", "UCchan")]);
+    c.execute(
+        "INSERT INTO allowed_videos VALUES('v1', NULL, 'p1', 'auto-allowed', 0)",
+        [],
+    )
+    .unwrap();
+    run_pass(&c, fixtures(), T0, None);
+    assert_eq!(
+        strings(&c, "SELECT youtube_id FROM playable ORDER BY 1"),
+        ["v1", "v2", "v3", "v5"]
+    );
+}
+
+#[test]
 fn a_video_that_turns_private_drops_out_of_playable_on_refresh() {
     let c = db(&[("p9", "video", "pick")]);
     let mut t = fixtures();
@@ -143,7 +159,8 @@ fn a_video_that_turns_private_drops_out_of_playable_on_refresh() {
         &[("part", "snippet,contentDetails,status"), ("id", "pick")],
         json!({"items":[{"id":"pick","snippet":{"title":"Picked"},"contentDetails":{"duration":"PT1M"},"status":{"privacyStatus":"private"}}]}),
     );
-    run_pass(&c, &t, T0 + 2 * DAY_S, None);
+    // Fetched a few hours before the nightly run, and still refreshed by it.
+    run_pass(&c, &t, T0 + 3 * 3600, None);
     assert!(strings(&c, "SELECT youtube_id FROM playable").is_empty());
     assert_eq!(
         strings(
@@ -319,7 +336,7 @@ fn rules_judge_what_the_worker_brings_in_later() {
           {"id":"v6","snippet":{"title":"Six","channelId":"UCchan","channelTitle":"Chan"},"contentDetails":{"duration":"PT20M"},"status":{"privacyStatus":"public"}},
           {"id":"v7","snippet":{"title":"Seven","channelId":"UCchan","channelTitle":"Chan"},"contentDetails":{"duration":"PT1H30M"},"status":{"privacyStatus":"public"}}]}),
     );
-    run_pass(&c, &t, T0 + 900, None);
+    run_pass(&c, &t, T0 + DAY_S, None);
     let p = strings(&c, "SELECT youtube_id FROM playable ORDER BY 1");
     assert!(p.contains(&"v6".to_string()), "{p:?}");
     assert!(!p.contains(&"v7".to_string()), "{p:?}");

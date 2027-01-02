@@ -64,17 +64,38 @@ struct Policy {
     child_id: Option<String>,
 }
 
-/// One pass over `conn`: video policies, then channel and playlist expansion, then a refresh of
-/// stale metadata. Stops at the first quota refusal.
+/// The nightly pass over `conn`: video policies, then channel and playlist expansion, then a
+/// refresh of every video's metadata. Stops at the first quota refusal.
 pub fn run_pass<T: Transport>(
     conn: &Connection,
     transport: T,
     now: i64,
     thumbs: Option<&Path>,
 ) -> PassReport {
+    report(conn, transport, now, thumbs, None)
+}
+
+/// Fetches what the one policy `policy` names, as a parent allows it; nothing else is refreshed.
+pub fn fetch_policy<T: Transport>(
+    conn: &Connection,
+    transport: T,
+    now: i64,
+    thumbs: Option<&Path>,
+    policy: &str,
+) -> PassReport {
+    report(conn, transport, now, thumbs, Some(policy))
+}
+
+fn report<T: Transport>(
+    conn: &Connection,
+    transport: T,
+    now: i64,
+    thumbs: Option<&Path>,
+    only: Option<&str>,
+) -> PassReport {
     let mut client = Client::new(transport, DbMeter::new(conn, now));
     let mut outcome = "ok";
-    let r = pass(conn, &mut client, now, thumbs, &mut outcome);
+    let r = pass(conn, &mut client, now, thumbs, only, &mut outcome);
     if let Err(YtErr::Quota) = r {
         outcome = "quota";
     }
@@ -109,16 +130,17 @@ fn pass<T: Transport>(
     client: &mut Client<T, DbMeter<'_>>,
     now: i64,
     thumbs: Option<&Path>,
+    only: Option<&str>,
     outcome: &mut &'static str,
 ) -> Result<(), YtErr> {
     resolve_handles(conn, client, now, outcome)?;
     let policies: Vec<Policy> = conn
         .prepare(
             "SELECT id, kind, youtube_id, child_id FROM allow_policies
-             WHERE removed_at IS NULL ORDER BY added_at, id",
+             WHERE removed_at IS NULL AND (?1 IS NULL OR id = ?1) ORDER BY added_at, id",
         )
         .and_then(|mut q| {
-            q.query_map([], |r| {
+            q.query_map([only], |r| {
                 Ok(Policy {
                     id: r.get(0)?,
                     kind: r.get(1)?,
@@ -135,7 +157,12 @@ fn pass<T: Transport>(
         });
 
     let picked: Vec<&Policy> = policies.iter().filter(|p| p.kind == "video").collect();
-    let mut ids: Vec<String> = picked.iter().map(|p| p.youtube_id.clone()).collect();
+    // The nightly pass leaves known videos to the refresh, which takes the oldest first.
+    let mut ids: Vec<String> = picked
+        .iter()
+        .map(|p| p.youtube_id.clone())
+        .filter(|id| only.is_some() || !fetched_since(conn, id, i64::MIN))
+        .collect();
     ids.dedup();
     if soft(ingest(conn, client, &ids, now, thumbs), outcome)?.is_some() {
         for p in picked {
@@ -145,7 +172,20 @@ fn pass<T: Transport>(
     for p in policies.iter().filter(|p| p.kind != "video") {
         expand(conn, client, p, now, thumbs, outcome)?;
     }
-    refresh(conn, client, now, thumbs, outcome)
+    if only.is_none() {
+        refresh(conn, client, now, thumbs, outcome)?;
+    }
+    Ok(())
+}
+
+/// Whether `id` has metadata fetched after `since`.
+fn fetched_since(conn: &Connection, id: &str, since: i64) -> bool {
+    conn.query_row(
+        "SELECT 1 FROM videos WHERE youtube_id = ? AND fetched_at > ?",
+        rusqlite::params![id, since],
+        |_| Ok(()),
+    )
+    .is_ok()
 }
 
 /// Rewrites channel policies still stored under an `@handle` to the channel's `UC` id: the Data
@@ -204,8 +244,9 @@ fn allow(conn: &Connection, id: &str, p: &Policy, state: &str, now: i64) {
     );
 }
 
-/// Pages a channel's uploads (or a playlist) until a known id, then fetches metadata for the new
-/// ids and writes their rows. Nothing is written unless the whole expansion completed.
+/// Pages a channel's uploads (or a playlist), then fetches metadata for the new ids and writes
+/// their rows. Every page is read until one expansion has completed; after that, paging stops at
+/// a known id. Nothing is written unless the expansion completed.
 fn expand<T: Transport>(
     conn: &Connection,
     client: &mut Client<T, DbMeter<'_>>,
@@ -246,6 +287,14 @@ fn expand<T: Transport>(
         )
         .is_ok()
     };
+    // Videos already known when the policy was added say nothing about the ones after them.
+    let whole: bool = conn
+        .query_row(
+            "SELECT whole FROM policy_fetch WHERE policy_id = ?",
+            [&p.id],
+            |r| r.get(0),
+        )
+        .unwrap_or(false);
     let mut new_ids: Vec<String> = Vec::new();
     let mut token: Option<String> = None;
     'pages: loop {
@@ -253,7 +302,7 @@ fn expand<T: Transport>(
             return Ok(());
         };
         for id in page.ids {
-            if known(&id) {
+            if whole && known(&id) {
                 break 'pages;
             }
             if !new_ids.contains(&id) {
@@ -265,21 +314,21 @@ fn expand<T: Transport>(
             None => break,
         }
     }
-    let fresh = |id: &str| -> bool {
-        conn.query_row(
-            "SELECT 1 FROM videos WHERE youtube_id = ? AND fetched_at > ?",
-            rusqlite::params![id, now - DAY_S],
-            |_| Ok(()),
-        )
-        .is_ok()
-    };
-    let need: Vec<String> = new_ids.iter().filter(|i| !fresh(i)).cloned().collect();
+    let need: Vec<String> = new_ids
+        .iter()
+        .filter(|i| !fetched_since(conn, i, now - DAY_S))
+        .cloned()
+        .collect();
     if soft(ingest(conn, client, &need, now, thumbs), outcome)?.is_none() {
         return Ok(());
     }
     for id in &new_ids {
         allow(conn, id, p, "auto-allowed", now);
     }
+    let _ = conn.execute(
+        "INSERT OR REPLACE INTO policy_fetch(policy_id, whole) VALUES(?, 1)",
+        [&p.id],
+    );
     Ok(())
 }
 
@@ -367,8 +416,8 @@ fn fetch_thumb<T: Transport>(
     Some(name)
 }
 
-/// Re-fetches every video whose metadata is over a day old, so a video that went private drops
-/// out and one that came back returns.
+/// Re-fetches every video this pass has not already fetched, oldest first, so a video that went
+/// private drops out and one that came back returns.
 fn refresh<T: Transport>(
     conn: &Connection,
     client: &mut Client<T, DbMeter<'_>>,
@@ -377,8 +426,10 @@ fn refresh<T: Transport>(
     outcome: &mut &'static str,
 ) -> Result<(), YtErr> {
     let stale: Vec<String> = conn
-        .prepare("SELECT youtube_id FROM videos WHERE fetched_at < ? ORDER BY fetched_at")
-        .and_then(|mut q| q.query_map([now - DAY_S], |r| r.get(0))?.collect())
+        .prepare(
+            "SELECT youtube_id FROM videos WHERE fetched_at < ? ORDER BY fetched_at, youtube_id",
+        )
+        .and_then(|mut q| q.query_map([now], |r| r.get(0))?.collect())
         .unwrap_or_default();
     soft(ingest(conn, client, &stale, now, thumbs), outcome)?;
     Ok(())
