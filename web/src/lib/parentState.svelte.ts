@@ -39,6 +39,9 @@ export type Policy = {
 export type Req = { id: string; child_name: string; kind: string; title: string; channel_title: string; youtube_id: string };
 export type Grant = { id: string; title: string; youtube_id: string; granted_at: number; watched_s: number; charge: number; end_reason: string | null; thumb?: string | null };
 
+/** The toast for something that is now allowed but whose videos Cubby could not get. */
+const NOT_FETCHED = 'Allowed, but the videos could not be fetched yet. Cubby tries again tonight; add the link again to try now.';
+
 /** Everything the /parent sections share; the layout owns one and the section routes read it. */
 export class ParentState {
 	error = $state('');
@@ -103,8 +106,9 @@ export class ParentState {
 		if (!this.url.trim() || this.adding) return;
 		this.adding = true;
 		this.addError = '';
+		let added;
 		try {
-			await api('POST', '/api/parent/policies', { url: this.url, child_id: this.scope || null });
+			added = await api('POST', '/api/parent/policies', { url: this.url, child_id: this.scope || null });
 		} catch (e) {
 			this.addError = e instanceof Error ? e.message : String(e);
 			throw e;
@@ -113,11 +117,13 @@ export class ParentState {
 		}
 		this.url = '';
 		await this.load();
+		return added?.pending ? NOT_FETCHED : undefined;
 	};
 	// The actions below throw on failure: ActionButton turns that into the error toast.
 	act = async (method: string, path: string, body?: unknown) => {
-		await api(method, path, body);
+		const r = await api(method, path, body);
 		await this.load();
+		return r?.pending ? NOT_FETCHED : undefined;
 	};
 	saveBudget = async (id: string) => {
 		const body = budgetBody(this.forms[id]);

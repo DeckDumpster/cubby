@@ -456,7 +456,7 @@ async fn resolve_target(s: &Arc<AppState>, f: &ParentOf, url: &str) -> Result<Ta
         });
     };
     let Some(resolver) = s.resolver.clone() else {
-        // No API key: a handle is kept as typed and the worker resolves it on its next pass.
+        // No API key: a handle is kept as typed and the worker resolves it on its nightly run.
         return match lookup {
             ChannelLookup::Handle(_) => Ok(Target {
                 kind,
@@ -528,21 +528,28 @@ async fn add_policy(
     {
         store::set_rules(&c, &id, &rules.rules()?).map_err(invalid)?;
     }
-    // Ingest before answering so the child sees the video at once; a failure here leaves the
-    // policy pending for the worker's next pass.
+    let pending = fetch_now(&s, &f, &id).await?;
+    Ok(Json(
+        json!({"id": id, "kind": r.kind, "youtube_id": r.youtube_id, "title": r.title,
+        "pending": pending}),
+    ))
+}
+
+/// Fetches what `policy` names before answering, so the child sees it at once. True when that did
+/// not happen: the policy stays marked until the parent adds it again or the nightly run gets it.
+async fn fetch_now(s: &Arc<AppState>, f: &ParentOf, policy: &str) -> Result<bool> {
     if let Some(ingest) = s.ingest.clone() {
-        let state = s.clone();
-        let family = f.0.clone();
+        let (state, family, id) = (s.clone(), f.0.clone(), policy.to_string());
         let _ = tokio::task::spawn_blocking(move || {
             if let Ok(c) = open_own(&state, &family) {
-                ingest(&c);
+                ingest(&c, &id);
             }
         })
         .await;
     }
-    Ok(Json(
-        json!({"id": id, "kind": r.kind, "youtube_id": r.youtube_id, "title": r.title}),
-    ))
+    Ok(store::list_policies(&conn(s, f)?)?
+        .iter()
+        .any(|p| p.id == policy && p.pending))
 }
 
 async fn remove_policy(
@@ -724,8 +731,13 @@ async fn resolve(
     if b.n > 50 {
         return Err(bad("allow at most 50 at a time"));
     }
-    let kind = store::resolve_request(&conn(&s, &f)?, &id, &b.action, b.n, unix_now())?
+    let done = store::resolve_request(&conn(&s, &f)?, &id, &b.action, b.n, unix_now())?
         .ok_or_else(|| not_found("open request"))?;
+    let pending = match &done.channel_policy {
+        Some(policy) => fetch_now(&s, &f, policy).await?,
+        None => false,
+    };
+    let kind = done.kind;
     if s.sink.enabled() {
         let state = s.clone();
         let resolution = match b.action.as_str() {
@@ -740,5 +752,5 @@ async fn resolve(
             )
         });
     }
-    Ok(Json(json!({"ok": true})))
+    Ok(Json(json!({"ok": true, "pending": pending})))
 }

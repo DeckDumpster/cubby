@@ -25,7 +25,7 @@
 	<ul class="list">
 		{#each ps.policies as p (p.id)}
 			<li>
-				<span class="grow"><b class="pill">{p.kind}</b> {p.title || p.youtube_id}{#if p.pending} <b class="pill">pending</b>{/if} <small>— {ps.childName(p.child_id)}</small></span>
+				<span class="grow"><b class="pill">{p.kind}</b> {p.title || p.youtube_id}{#if p.pending} <b class="pill">not fetched yet</b>{/if} <small>— {ps.childName(p.child_id)}</small></span>
 				<ActionButton class="danger" run={() => ps.act('DELETE', `/api/parent/policies/${p.id}`)} done="Removed {p.title || p.youtube_id}" fail="remove it">Remove</ActionButton>
 				{#if p.kind !== 'video'}<PolicyRules policy={p} />{/if}
 			</li>

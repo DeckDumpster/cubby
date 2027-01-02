@@ -64,7 +64,7 @@ test('one press of Add (or Enter) saves the link and it survives a reload', asyn
 		if (r.method() === 'POST' && u.endsWith('/policies')) {
 			posts.push(r.postDataJSON());
 			saved.push({ id: 'p' + (saved.length + 1), kind: 'video', youtube_id: 'dQw4w9WgXcQ', child_id: null, title: '', pending: true });
-			return route.fulfill({ json: {} });
+			return route.fulfill({ json: { pending: true } });
 		}
 		return route.fulfill({ json: u.includes('/children') ? CHILDREN : u.includes('/policies') ? saved : [] });
 	});
@@ -73,7 +73,8 @@ test('one press of Add (or Enter) saves the link and it survives a reload', asyn
 	await input.fill('https://youtu.be/dQw4w9WgXcQ');
 	await page.getByRole('button', { name: 'Add', exact: true }).click();
 	await expect(page.getByText('dQw4w9WgXcQ')).toBeVisible();
-	await expect(page.getByText('pending')).toBeVisible();
+	await expect(page.getByText('not fetched yet')).toBeVisible();
+	await expect(page.getByRole('region', { name: 'Notifications' })).toContainText('could not be fetched yet');
 	await expect(input).toHaveValue('');
 	await page.reload();
 	await expect(page.getByText('dQw4w9WgXcQ')).toBeVisible();

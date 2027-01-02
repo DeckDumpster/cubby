@@ -1,8 +1,8 @@
 [Unit]
-Description=Cubby metadata worker, every 15 minutes
+Description=Cubby metadata worker, nightly
 
 [Timer]
-OnCalendar=*:0/15
+OnCalendar=*-*-* 03:00:00 America/Los_Angeles
 Persistent=true
 
 [Install]
