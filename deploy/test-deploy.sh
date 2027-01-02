@@ -16,7 +16,8 @@ grep -q 'dir: /data' litestream.yml || fail "litestream dir"
 grep -q 'pattern: "\*.sqlite"' litestream.yml || fail "litestream pattern"
 grep -q 'bucket: cubby-backups' litestream.yml || fail "litestream bucket"
 grep -q '^snapshot:' litestream.yml || fail "snapshot block must be top level"
-grep -q '^Image=docker.io/litestream/litestream' cubby-litestream.container || fail "litestream image"
+# Before 0.5.20 an idle database re-lists every level 1 file in the bucket, which costs money.
+grep -qx 'Image=docker.io/litestream/litestream:0.5.22' cubby-litestream.container || fail "litestream image"
 grep -q 'Volume=cubby-data:/data' cubby-litestream.container || fail "litestream volume"
 
 # --- Restore drill refuses without a replica URL and without a target.

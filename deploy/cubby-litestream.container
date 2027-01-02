@@ -3,7 +3,7 @@ Description=Cubby Litestream replica to S3
 After=cubby-server.service
 
 [Container]
-Image=docker.io/litestream/litestream:0.5.16
+Image=docker.io/litestream/litestream:0.5.22
 # AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY / LITESTREAM_S3_PATH / LITESTREAM_S3_REGION.
 EnvironmentFile=%h/.config/cubby/litestream.env
 Volume=cubby-data:/data:Z
